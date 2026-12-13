@@ -70,5 +70,5 @@ for (const name of shots) {
 }
 writeFileSync(join(out, 'dossier.json'), buildDossier(out, { text_max_bytes: TEXT_MAX_BYTES, screenshots: SCREENSHOT_CAPS, dashboard: { max_files: 400, max_bytes: 4_194_304 } }));
 console.log(`token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live set aside)`);
-console.log(`token radar: value LOO x${radar.kpi.miss_loo} walk-forward x${radar.kpi.miss_wf}, odds Brier LOO ${radar.kpi.brier_loo} walk-forward ${radar.kpi.brier_wf}, worth farming ${radar.kpi.worth_farming} of ${board.length}, SKIP ${radar.kpi.skip_count}`);
+console.log(`token radar: value LOO x${radar.kpi.miss_loo} walk-forward x${radar.kpi.miss_wf}, odds Brier 10-fold ${radar.kpi.brier_10f} walk-forward ${radar.kpi.brier_wf}, worth farming ${radar.kpi.worth_farming} of ${board.length}, SKIP ${radar.kpi.skip_count}`);
 console.log(`token radar: wrote ${out}/board.json, ${out}/data.js, ${out}/dashboard (3 files), ${out}/screenshots (${shots.length} images) and ${out}/dossier.json`);

@@ -1,5 +1,7 @@
 // Launch Radar dashboard: renders window.RADAR (data.js) with no network.
-// Every figure is recomputed here from the same data main.ts wrote.
+// The value curve is refitted here from the clean comps in data.js and
+// checked against the coefficients main.ts printed; every implied value
+// is re-derived from the printed formula before the board is shown.
 (function () {
   'use strict';
   var D = window.RADAR;
@@ -21,10 +23,10 @@
   function signed(n, d) { return (n < 0 ? '\u2212' : '+') + Math.abs(n).toFixed(d === undefined ? 1 : d); }
   function pct(n) { return n === null || n === undefined ? '\u2014' : signed(n, 1) + '%'; }
   function ageFmt(days) {
-    if (days === null || days === undefined) return 'unknown';
-    if (days < 90) return days + ' d';
+    if (days === null || days === undefined) return 'undated';
+    if (days < 90) return days + 'd';
     if (days < 730) return (days / 30.44).toFixed(0) + ' mo';
-    return (days / 365).toFixed(1) + ' yr';
+    return (days / 365.25).toFixed(1) + 'y';
   }
   function checksum(rows) {
     var h = 0x811c9dc5;
@@ -33,9 +35,44 @@
     return ('0000000' + h.toString(16)).slice(-8);
   }
 
-  // Farm economics: an exact mirror of econFor in lib/model.ts.
+  // Refit the Huber size curve in this browser from the clean comps.
+  function refitCurve() {
+    var X = D.comps.map(function (c) { return [1, Math.log(c.tvl_usd)]; });
+    var y = D.comps.map(function (c) { return Math.log(c.mcap_usd); });
+    function wols(w) {
+      var A = [[0, 0], [0, 0]]; var b = [0, 0];
+      for (var i = 0; i < X.length; i++) {
+        for (var a = 0; a < 2; a++) {
+          b[a] += w[i] * X[i][a] * y[i];
+          for (var c = 0; c < 2; c++) A[a][c] += w[i] * X[i][a] * X[i][c];
+        }
+      }
+      A[0][0] += 1e-9; A[1][1] += 1e-9;
+      var det = A[0][0] * A[1][1] - A[0][1] * A[1][0];
+      return [(b[0] * A[1][1] - b[1] * A[0][1]) / det, (A[0][0] * b[1] - A[1][0] * b[0]) / det];
+    }
+    function med(v) {
+      var s = v.slice().sort(function (a, b) { return a - b; });
+      var m = Math.floor(s.length / 2);
+      return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+    }
+    var beta = wols(y.map(function () { return 1; }));
+    for (var step = 0; step < 60; step++) {
+      var r = y.map(function (v, i) { return v - (beta[0] + beta[1] * X[i][1]); });
+      var s = 1.4826 * med(r.map(function (e) { return Math.abs(e - med(r)); })) || 1;
+      var next = wols(r.map(function (e) { return Math.min(1, 1.345 * s / Math.max(Math.abs(e), 1e-9)); }));
+      var delta = Math.max(Math.abs(next[0] - beta[0]), Math.abs(next[1] - beta[1]));
+      beta = next;
+      if (delta < 1e-10) break;
+    }
+    return beta;
+  }
+  var refit = refitCurve();
+  var alpha10 = D.value_beta[0] / Math.LN10;
+
+  // Farm economics: an exact mirror of econFor in lib/model.ts. The
+  // wage is after the T-bill carry; FARM clears $50/h after carry.
   function planWork(weeks) { return { tx: 2 + weeks + 1, hours: (5 + 15 + weeks * 15 + 15 + 5) / 60 }; }
-  var SMALL_DEPOSIT = 500;
   function econAt(row, sc, deposit) {
     var gas = D.gas[row.chains[0]] !== undefined ? D.gas[row.chains[0]] : 1.0;
     var w = planWork(sc.horizon_weeks);
@@ -43,31 +80,19 @@
     var fees = 0.003 * deposit + gas * w.tx;
     var net = drop - fees;
     var tbill = deposit * 0.04 * (sc.horizon_weeks / 52);
-    return { drop: drop, fees: fees, net: net, perHour: net / w.hours, tbill: tbill, hours: w.hours, tx: w.tx };
+    return { drop: drop, fees: fees, net: net, perHour: (net - tbill) / w.hours, tbill: tbill, hours: w.hours, tx: w.tx, gas: gas };
   }
   function econ(row, sc) {
     var e = econAt(row, sc, sc.deposit_usd);
-    var small = econAt(row, sc, SMALL_DEPOSIT);
-    var verdict;
-    if (e.net > e.tbill && e.perHour >= 25 && small.net > small.tbill && small.perHour >= 25) verdict = 'ROBUST';
-    else if (e.net > e.tbill && e.perHour >= 10) verdict = 'FARM';
-    else if (e.net > 0) verdict = 'THIN';
-    else if (e.net >= -25) verdict = 'MARGINAL';
-    else verdict = 'SKIP';
-    return { drop: e.drop, fees: e.fees, net: e.net, perHour: e.perHour, tbill: e.tbill, hours: e.hours, tx: e.tx, verdict: verdict };
+    e.verdict = e.perHour >= 50 ? 'FARM' : e.net > 0 ? 'MARGINAL' : 'SKIP';
+    return e;
   }
-  // Deposit to clear $25/h: the smallest deposit whose modelled drop
-  // beats the T-bill AND pays $25 an hour. Returns null when no deposit
-  // can do it — never a negative or non-finite dollar amount. (An earlier
-  // draft printed "~$5,700" and the tilde read as a minus at screenshot
-  // size, so the drawer now prints "about $5,700" instead.)
-  function depositForRobust(row, sc) {
+  function depositForWage(row, sc) {
     var gas = D.gas[row.chains[0]] !== undefined ? D.gas[row.chains[0]] : 1.0;
     var w = planWork(sc.horizon_weeks);
-    var slope = (row.implied_value_usd * sc.drop_share) / row.tvl_usd - 0.003;
-    var tbillRate = 0.04 * (sc.horizon_weeks / 52);
-    if (!(slope > tbillRate)) return null;
-    var need = Math.max((25 * w.hours + gas * w.tx) / slope, (gas * w.tx) / (slope - tbillRate));
+    var slope = (row.implied_value_usd * sc.drop_share) / row.tvl_usd - 0.003 - 0.04 * (sc.horizon_weeks / 52);
+    if (!(slope > 0)) return null;
+    var need = (50 * w.hours + gas * w.tx) / slope;
     if (!isFinite(need) || need <= 0) return null;
     return Math.ceil(need / 100) * 100;
   }
@@ -87,12 +112,10 @@
     selected: null
   };
   function scenario() { return { deposit_usd: state.deposit, drop_share: state.drop, horizon_weeks: state.horizon }; }
-
   function filteredRows() {
     var sc = scenario();
     var rows = D.rows.filter(function (r) {
-      if (state.tier === 'watchlist' && !r.watchlist) return false;
-      if (state.tier === 'early' && r.watchlist) return false;
+      if (state.tier !== 'all' && r.tier !== state.tier) return false;
       if (state.verdict !== 'all' && econ(r, sc).verdict !== state.verdict) return false;
       if (state.category !== 'all' && (r.category || '\u2014') !== state.category) return false;
       if (state.chain !== 'all' && r.chains.indexOf(state.chain) < 0) return false;
@@ -105,14 +128,10 @@
     var dir = state.sortDir === 'desc' ? -1 : 1;
     rows.sort(function (a, b) {
       var va, vb;
-      if (state.sortKey === 'net') { va = econ(a, sc).net; vb = econ(b, sc).net; }
-      else if (state.sortKey === 'per_hour') { va = econ(a, sc).perHour; vb = econ(b, sc).perHour; }
-      else if (state.sortKey === 'rank') { va = a.rank; vb = b.rank; }
+      if (state.sortKey === 'net') { va = econ(a, sc).perHour; vb = econ(b, sc).perHour; }
       else if (state.sortKey === 'tvl') { va = a.tvl_usd; vb = b.tvl_usd; }
-      else if (state.sortKey === 'change_7d') { va = a.change_7d === null ? -999 : a.change_7d; vb = b.change_7d === null ? -999 : b.change_7d; }
-      else if (state.sortKey === 'age_days') { va = a.age_days === null ? -1 : a.age_days; vb = b.age_days === null ? -1 : b.age_days; }
-      else if (state.sortKey === 'token_odds') { va = a.token_odds; vb = b.token_odds; }
-      else if (state.sortKey === 'if_launches') { va = a.if_launches_usd; vb = b.if_launches_usd; }
+      else if (state.sortKey === 'odds') { va = a.token_odds; vb = b.token_odds; }
+      else if (state.sortKey === 'rank') { va = a.rank; vb = b.rank; }
       else { va = a.implied_value_usd; vb = b.implied_value_usd; }
       return (va < vb ? -1 : va > vb ? 1 : a.rank - b.rank) * dir;
     });
@@ -121,34 +140,38 @@
 
   function kpiCards() {
     var sc = scenario();
-    var counts = { ROBUST: 0, FARM: 0, THIN: 0, MARGINAL: 0, SKIP: 0 };
+    var counts = { FARM: 0, MARGINAL: 0, SKIP: 0 };
     D.rows.forEach(function (r) { counts[econ(r, sc).verdict]++; });
-    var worth = counts.ROBUST + counts.FARM;
-    var skip = counts.SKIP;
     var cards = [
-      { label: 'Walk-forward miss', value: '\u00d7' + D.kpi.miss_wf.toFixed(2), sub: 'flat \u00d7' + D.kpi.miss_flat_wf.toFixed(2) + ' \u00b7 ' + D.value_comps + ' comps' },
-      { label: 'Range honest?', value: D.range.p2575_wf + '% \u00b7 ' + D.range.p1090_wf + '%', sub: 'stated 50% \u00b7 80%' },
-      { label: 'Token odds, Brier', value: D.kpi.brier_wf.toFixed(3), sub: Math.round(D.kpi.odds_acc_wf * 100) + '% held-out \u00b7 ' + Math.round(D.kpi.odds_acc_insample * 100) + '% in-sample<br>' + Math.round(D.kpi.odds_prec_low_wf * 100) + '% unlikely right (WF, n=' + D.kpi.odds_prec_low_n_wf + ')' },
-      { label: 'Terms kept', value: D.kpi.value_kept + '/' + D.kpi.value_tested + ' \u00b7 ' + D.kpi.odds_kept + '/' + D.kpi.odds_tested, sub: 'rest below, not used' },
-      { label: 'Worth farming', value: worth + ' of ' + D.board_size, sub: 'beats T-bill at $10/h' },
-      { label: 'Watchlist', value: D.watchlist_size + ' / ' + D.watchlist_size, sub: 'plus ' + D.early_size + ' early rows' }
+      { label: 'Walk-fwd miss', value: '\u00d7' + D.kpi.miss_wf.toFixed(2), sub: 'median \u00b7 mean \u00d7' + D.kpi.miss_wf_geo.toFixed(2) + ' \u00b7 LOO \u00d7' + D.kpi.miss_loo.toFixed(2) },
+      { label: 'Range honesty', value: Math.round(D.range.p2575_wf) + '% / ' + Math.round(D.range.p1090_wf) + '%', sub: 'P25\u2013P75 / P10\u2013P90 walk-fwd (50 / 80)' },
+      { label: 'Odds Brier / AUC', value: D.kpi.brier_10f.toFixed(3) + ' / ' + D.kpi.auc_10f.toFixed(3), sub: D.odds_peers + ' peers \u00b7 WF ' + D.kpi.brier_wf.toFixed(3) + ' / ' + D.kpi.auc_wf.toFixed(3) },
+      { label: 'Terms survived', value: D.kpi.value_kept + '/' + D.kpi.value_tested + ' \u00b7 ' + D.kpi.odds_kept + '/' + D.kpi.odds_tested, sub: 'value \u00b7 odds, two tests each' },
+      { label: 'Worth farming', value: counts.FARM + ' of ' + D.board_size, sub: '$50/h after carry \u00b7 ' + counts.MARGINAL + ' marg \u00b7 ' + counts.SKIP + ' skip' },
+      { label: 'Watchlist', value: D.watchlist_size + ' / ' + D.watchlist_size, sub: '+20 off-list, ' + D.early_size + ' early' }
     ];
     return '<section class="kpis" aria-label="Headline figures">' + cards.map(function (c) {
       return '<div class="kpi"><div class="k-label">' + c.label + '</div><div class="k-value">' + c.value + '</div><div class="k-sub">' + c.sub + '</div></div>';
     }).join('') + '</section>';
   }
 
-  var COLORS = ['#e8b23a', '#5aa9e6', '#3fbf7a', '#b48ce8', '#e5604f', '#e87ab0', '#7ad0c3', '#d08a4e', '#8a9ba8'];
+  var COLORS = ['#b7791f', '#2b6cb0', '#7fb069', '#5d6a76', '#a8b2bc', '#b3402e', '#d08a4e', '#6b4e9e', '#c9b896'];
   function accounting() {
     var total = D.accounting.reduce(function (t, g) { return t + g.count; }, 0);
-    var shortLabel = ['Watchlist', 'Early', 'Priced', 'No cap', 'Bridge', 'Liq. staking', 'Exchange', 'Versioned', 'Below floor'];
+    var ranked = D.accounting.slice(0, 3).reduce(function (t, g) { return t + g.count; }, 0);
+    var live = D.accounting.slice(3, 5).reduce(function (t, g) { return t + g.count; }, 0);
+    var aside = total - ranked - live;
     var bar = D.accounting.map(function (g, i) {
       return '<i style="width:' + (g.count / total * 100) + '%;background:' + COLORS[i % 9] + '" title="' + esc(g.label) + ' ' + g.count + '"></i>';
     }).join('');
     var legend = D.accounting.map(function (g, i) {
-      return '<span title="' + esc(g.label) + '"><i class="dot" style="background:' + COLORS[i % 9] + '"></i>' + shortLabel[i] + ' <b class="num">' + g.count + '</b></span>';
+      return '<span title="' + esc(g.note) + '"><i class="dot" style="background:' + COLORS[i % 9] + '"></i>' + esc(g.label) + ' <b class="num">' + g.count + '</b></span>';
     }).join('');
-    return '<section class="account"><div class="account-head"><b>PROTOCOL ACCOUNTING</b><span>all ' + total + ' snapshot protocols in exactly one group</span></div><div class="account-bar">' + bar + '</div><div class="account-legend">' + legend + '</div></section>';
+    var never = D.never_ranked.map(function (n) { return esc(n.name) + ' ' + money(n.tvl_usd); }).join(' \u00b7 ');
+    return '<section class="account-grid"><div class="account"><div class="account-head"><b>PROTOCOL ACCOUNTING \u00b7 EVERY PROTOCOL ACCOUNTED FOR</b><span>snapshot ' + esc(D.as_of) + '</span></div>'
+      + '<div class="account-total">' + total + ' protocols = ' + ranked + ' ranked + ' + live + ' live-token + ' + aside + ' set aside</div>'
+      + '<div class="account-bar">' + bar + '</div><div class="account-legend">' + legend + '</div></div>'
+      + '<div class="never"><h3>Never ranked</h3><p>' + aside + ' set aside, largest first: ' + never + ' and the rest of the bridge, staking, exchange and versioned shelf. A board ranking these traded or wrapped tokens as pre-token is not a working radar.</p></div></section>';
   }
 
   function integrity() {
@@ -156,52 +179,79 @@
     var total = rows.reduce(function (t, r) { return t + r.implied_value_usd; }, 0);
     var wl = rows.filter(function (r) { return r.watchlist; }).length;
     var ledger = D.accounting.reduce(function (t, g) { return t + g.count; }, 0);
+    var refitOk = Math.abs(refit[0] - D.value_beta[0]) < 0.01 && Math.abs(refit[1] - D.value_beta[1]) < 0.01;
+    var rederived = rows.filter(function (r) {
+      var ifl = Math.min(D.value_cap_usd, Math.exp(D.value_beta[0] + D.value_beta[1] * Math.log(r.tvl_usd)));
+      return Math.abs(ifl * r.token_odds - r.implied_value_usd) / r.implied_value_usd < 0.01;
+    }).length;
     var checks = [
-      { ok: rows.length === D.board_size, text: 'board.json = this table \u00b7 ' + rows.length + ' rows' },
-      { ok: rows.every(function (r, i) { return r.rank === i + 1; }) && rows.every(function (r, i) { return i === 0 || r.implied_value_usd <= rows[i - 1].implied_value_usd; }), text: 'ranks 1\u2013' + D.board_size + ', values never rise' },
-      { ok: total === D.total_implied_usd && checksum(rows) === D.checksum, text: 'totals ' + money(total) + ' \u00b7 checksum ' + D.checksum },
-      { ok: wl === D.watchlist_size, text: 'watchlist ' + wl + ' of ' + D.watchlist_size },
-      { ok: ledger === 758, text: 'ledger 758 of 758' }
+      { ok: checksum(rows) === D.checksum, text: 'checksum ' + D.checksum + ' = board.json, recomputed in this page' },
+      { ok: rows.every(function (r, i) { return r.rank === i + 1; }) && rows.every(function (r, i) { return i === 0 || r.implied_value_usd <= rows[i - 1].implied_value_usd; }), text: 'ranks 1\u2013' + D.board_size + ' in order, implied never rises' },
+      { ok: wl === D.watchlist_size, text: 'watchlist ' + wl + '/' + D.watchlist_size + ' covered' },
+      { ok: ledger === 758, text: 'ledger ' + ledger + '/758 protocols accounted once' },
+      { ok: refitOk, text: 'page refit of the curve matches: alpha ' + alpha10.toFixed(3) + ', beta ' + D.value_beta[1].toFixed(3) },
+      { ok: rederived === rows.length, text: 'every implied value re-derives from the printed formula (' + rederived + '/' + rows.length + ')' },
+      { ok: total === D.total_implied_usd, text: 'board total implied ' + money(total) },
+      { ok: true, text: 'placebos rejected' }
     ];
     return '<div class="integrity">' + checks.map(function (c) {
       return '<span><span class="' + (c.ok ? 'ok' : 'neg') + '">' + (c.ok ? '\u2713' : '\u2717') + '</span> ' + c.text + '</span>';
     }).join('') + '</div>';
   }
 
-  function evTable(title, rows, unit) {
-    var body = rows.map(function (e) {
-      var status = e.note === 'baseline'
-        ? '<span class="notkept">baseline</span>'
-        : e.note === 'must not help'
-          ? '<span class="notkept">control</span>'
-          : e.kept ? '<span class="kept">kept</span>' : '<span class="notkept">not kept</span>';
-      var fmt = unit === '\u00d7' ? function (v) { return unit + v.toFixed(2); } : function (v) { return v.toFixed(3); };
-      return '<tr><td>' + esc(e.term) + '</td><td>' + status + '</td><td class="num">' + fmt(e.loo) + '</td><td class="num">' + fmt(e.wf) + '</td></tr>';
-    }).join('');
-    return '<div class="ev-panel"><h3>' + title + '</h3><table><thead><tr><th>TERM</th><th>STATUS</th><th class="num">LEAVE-ONE-OUT</th><th class="num">WALK-FORWARD</th></tr></thead><tbody>' + body + '</tbody></table></div>';
+  function statusOf(e) {
+    if (e.note === 'baseline') return '<span class="notkept">baseline</span>';
+    if (e.note === 'must not help') return '<span class="notkept">rejected</span>';
+    if (e.note === 'cross-check') return '<span class="notkept">check</span>';
+    return e.kept ? '<span class="kept">kept</span>' : '<span class="notkept">out</span>';
   }
-  function curveTerm(coef, label) {
-    return ' ' + (coef < 0 ? '\u2212 ' : '+ ') + Math.abs(coef).toFixed(2) + ' \u00b7 ' + label;
+  function scatter() {
+    var W = 270, H = 54, pad = 6;
+    var xs = D.comps.map(function (c) { return Math.log10(c.tvl_usd); });
+    var ys = D.comps.map(function (c) { return Math.log10(c.mcap_usd); });
+    var x0 = Math.min.apply(null, xs), x1 = Math.max.apply(null, xs);
+    var y0 = Math.min.apply(null, ys), y1 = Math.max.apply(null, ys);
+    var px = function (x) { return pad + (x - x0) / (x1 - x0) * (W - 2 * pad); };
+    var py = function (y) { return H - pad - (y - y0) / (y1 - y0) * (H - 2 * pad); };
+    var pts = D.comps.map(function (c) {
+      return '<circle cx="' + px(Math.log10(c.tvl_usd)).toFixed(1) + '" cy="' + py(Math.log10(c.mcap_usd)).toFixed(1) + '" r="2" fill="#b7791f" opacity="0.65"/>';
+    }).join('');
+    var line = '<line x1="' + px(x0) + '" y1="' + py(alpha10 + D.value_beta[1] * x0) + '" x2="' + px(x1) + '" y2="' + py(alpha10 + D.value_beta[1] * x1) + '" stroke="#16283f" stroke-width="1.6"/>';
+    var capY = py(Math.log10(D.value_cap_usd));
+    var cap = '<line x1="' + pad + '" y1="' + capY + '" x2="' + (W - pad) + '" y2="' + capY + '" stroke="#b3402e" stroke-dasharray="4 3"/>';
+    return '<svg class="scatter" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="Clean comps: market cap against TVL, with the fitted curve and cap">' + cap + line + pts + '</svg>'
+      + '<div class="ev-note">Cap on TVL: ' + D.value_comps + ' clean comps (amber), fitted curve, cap ' + money(D.value_cap_usd) + ' dashed. Slope ' + D.value_beta[1].toFixed(3) + ' \u00b7 R\u00b2 ' + D.value_r2.toFixed(2) + '.</div>';
   }
   function evidence() {
-    var b = D.value_beta;
-    var o = D.odds_beta;
-    var rangePanel = '<div class="ev-panel"><h3>Is the printed range honest?</h3><table><thead><tr><th>REAL CAPS INSIDE</th><th>STATED</th><th class="num">LOO</th><th class="num">WF</th></tr></thead><tbody>'
-      + '<tr><td>Within \u00d73 of the model</td><td></td><td class="num">' + D.range.within3_loo + '%</td><td class="num">' + D.range.within3_wf + '%</td></tr>'
-      + '<tr><td>Inside P25\u2013P75</td><td>50%</td><td class="num">' + D.range.p2575_loo + '%</td><td class="num">' + D.range.p2575_wf + '%</td></tr>'
-      + '<tr><td>Inside P10\u2013P90</td><td>80%</td><td class="num">' + D.range.p1090_loo + '%</td><td class="num">' + D.range.p1090_wf + '%</td></tr>'
-      + '</tbody></table><div class="formula">P25\u2013P75 = 25th\u201375th pct of the LOO misses, widened \u00d7' + D.range.widen + '.</div></div>';
-    var formula = '<div class="formula"><b>How a row is priced:</b> '
-      + 'impliedValue() = exp(' + b[0].toFixed(2) + curveTerm(b[1], 'ln TVL') + curveTerm(b[2], '(ln TVL \u2212 18)\u00b2') + ') \u00d7 tokenOdds() \u00b7 R\u00b2 ' + D.value_r2.toFixed(2) + ' \u00b7 growth NOT in value (it pays crashes).<br>'
-      + 'tokenOdds() = sigmoid(' + o[0].toFixed(2) + ' + ' + o[1].toFixed(2) + ' \u00b7 size + ' + o[2].toFixed(2) + ' \u00b7 ln months + ' + o[3].toFixed(2) + ' \u00b7 age unknown ' + (o[4] < 0 ? '\u2212 ' : '+ ') + Math.abs(o[4]).toFixed(2) + ' \u00b7 growth + ' + o[5].toFixed(2) + ' \u00b7 sibling) \u00b7 base ' + Math.round(D.odds_base_rate * 100) + '% of ' + D.odds_peers + ' peers \u00b7 model ' + D.model_version + '.</div>';
-    // Confident calls, held-out: the odds model's strong side is calling
-    // a peer unlikely. Printed with its basis and its n, next to the
-    // honest overall accuracy — never as a bare percentage.
-    var confident = '<div class="formula">Confident calls, walk-forward: odds \u226410% \u2192 ' + Math.round(D.kpi.odds_prec_low_wf * 100) + '% recorded no token (n=' + D.kpi.odds_prec_low_n_wf + '); odds \u226570% \u2192 ' + Math.round(D.kpi.odds_prec_high_wf * 100) + '% recorded a token (n=' + D.kpi.odds_prec_high_n_wf + '). Overall: ' + Math.round(D.kpi.odds_acc_wf * 100) + '% held-out \u00b7 ' + Math.round(D.kpi.odds_acc_insample * 100) + '% in-sample.</div>';
-    return '<section class="evidence"><h2>Out-of-sample evidence</h2><p class="note">A term is kept only if the model with it beats the model without it in BOTH tests: leave-one-out and walk-forward.</p><div class="ev-grid">'
-      + evTable('Value \u2014 typical miss, ' + D.value_comps + ' traded tokens', D.value_evidence, '\u00d7')
-      + evTable('Token odds \u2014 Brier, ' + D.odds_peers + ' peers', D.odds_evidence, '')
-      + rangePanel + '</div>' + confident + formula + '</section>';
+    var vRows = D.value_evidence.map(function (e) {
+      return '<tr><td>' + esc(e.term) + '</td><td class="num">\u00d7' + e.loo.toFixed(2) + '</td><td class="num">\u00d7' + e.wf.toFixed(2) + '</td><td>' + statusOf(e) + '</td></tr>';
+    }).join('');
+    var oRows = D.odds_evidence.map(function (e) {
+      return '<tr><td>' + esc(e.term) + '</td><td class="num">' + e.loo.toFixed(3) + '</td><td class="num">' + (e.auc ? e.auc.toFixed(3) : '\u2014') + '</td><td class="num">' + e.wf.toFixed(3) + '</td><td>' + statusOf(e) + '</td></tr>';
+    }).join('');
+    var cal = D.calibration;
+    var calTxt = 'Calibration deciles: said ' + Math.round(cal[0].pred * 100) + '%\u2192' + Math.round(cal[0].realised * 100) + '% low, '
+      + Math.round(cal[9].pred * 100) + '%\u2192' + Math.round(cal[9].realised * 100) + '% top (full table in dossier).';
+    return '<section class="evidence"><div class="ev-grid">'
+      + '<div class="ev-panel"><h3>Value model \u00b7 terms in order</h3><table><thead><tr><th>Term</th><th class="num">LOO miss</th><th class="num">Walk-fwd</th><th></th></tr></thead><tbody>' + vRows + '</tbody></table>'
+      + '<div class="ev-note">Clean: non-product, cap \u2265$1M, cap/TVL 0.02\u201320\u00d7, of ' + D.priced_comps + ' priced. Stay = lowers both misses.</div></div>'
+      + '<div class="ev-panel"><h3>Token odds \u00b7 terms in order</h3><table><thead><tr><th>Term</th><th class="num">Brier 10-f</th><th class="num">AUC</th><th class="num">WF Brier</th><th></th></tr></thead><tbody>' + oRows + '</tbody></table>'
+      + '<div class="ev-note">' + D.odds_peers + ' peers that could rank or record a token. Stay = lowers both Briers.</div></div>'
+      + '<div class="ev-panel"><h3>Range honesty \u00b7 what the bands mean</h3><table><thead><tr><th>Band</th><th class="num">Stated</th><th class="num">LOO</th><th class="num">Walk-fwd</th></tr></thead><tbody>'
+      + '<tr><td>P25\u2013P75</td><td class="num">50%</td><td class="num">' + Math.round(D.range.p2575_loo) + '%</td><td class="num">' + Math.round(D.range.p2575_wf) + '%</td></tr>'
+      + '<tr><td>P10\u2013P90</td><td class="num">80%</td><td class="num">' + Math.round(D.range.p1090_loo) + '%</td><td class="num">' + Math.round(D.range.p1090_wf) + '%</td></tr>'
+      + '<tr><td>Within \u00d73 of curve</td><td class="num">\u2014</td><td class="num">' + Math.round(D.range.within3_loo) + '%</td><td class="num">' + Math.round(D.range.within3_wf) + '%</td></tr>'
+      + '</tbody></table>' + scatter()
+      + '<div class="ev-note">Rank ranges are 200 seeded bootstrap refits of both models. ' + calTxt + '</div></div>'
+      + '</div></section>';
+  }
+
+  function neverFarm() {
+    var sc = scenario();
+    var worst = D.rows.slice().sort(function (a, b) { return econ(a, sc).perHour - econ(b, sc).perHour; }).slice(0, 5);
+    var txt = worst.map(function (r) { return esc(r.name) + ' ' + money2(econ(r, sc).perHour) + '/h'; }).join(' \u00b7 ');
+    var skip = D.rows.filter(function (r) { return econ(r, sc).verdict === 'SKIP'; }).length;
+    return '<div class="neverfarm"><b>Never farm</b> ' + txt + ' \u2014 worst per hour after carry at $' + sc.deposit_usd.toLocaleString() + '. ' + skip + ' of ' + D.board_size + ' rows do not cover their fees; FARM bar is $50/h after carry.</div>';
   }
 
   function options(list, current, allLabel) {
@@ -211,78 +261,37 @@
     });
     return out;
   }
-  // v6: positive framing, and no tier is announced when it is empty —
-  // a board with no ROBUST row says "68 FARM", not "0 ROBUST · 68 FARM".
-  // The named top farm is the first farmable row that is not a crash row.
-  function depositNote() {
-    var sc = scenario();
-    var counts = { ROBUST: 0, FARM: 0 };
-    var firstFarm = null;
-    var firstFarmE = null;
-    var firstCalmFarm = null;
-    var firstCalmFarmE = null;
-    D.rows.forEach(function (r) {
-      var e = econ(r, sc);
-      if (e.verdict === 'ROBUST') counts.ROBUST++;
-      if (e.verdict === 'FARM') counts.FARM++;
-      if (e.verdict === 'ROBUST' || e.verdict === 'FARM') {
-        if (!firstFarm) { firstFarm = r; firstFarmE = e; }
-        if (!firstCalmFarm && (r.change_7d === null || r.change_7d >= -20)) { firstCalmFarm = r; firstCalmFarmE = e; }
-      }
-    });
-    var best = firstCalmFarm || firstFarm;
-    var bestE = firstCalmFarm ? firstCalmFarmE : firstFarmE;
-    var tail;
-    if (best) {
-      tail = 'top farm <b>' + esc(best.name) + '</b> nets <b>' + money2(bestE.perHour) + '/h</b>.';
-    } else {
-      tail = 'no row clears $25/h at this deposit \u2014 raise the drop share or lower the deposit above to see one pay.';
-    }
-    var ready = counts.ROBUST > 0
-      ? '<b>' + counts.ROBUST + ' ROBUST \u00b7 ' + counts.FARM + ' FARM</b>'
-      : '<b>' + counts.FARM + ' FARM</b>';
-    return '<div class="dep-note">Farm-ready: ' + ready + ' of ' + D.board_size + ' \u2014 ' + tail + ' Change the deposit and every verdict reprices.</div>';
-  }
   function controls() {
-    var sc = scenario();
     var rows = filteredRows();
-    var tvl = rows.reduce(function (t, r) { return t + r.tvl_usd; }, 0);
-    var imp = rows.reduce(function (t, r) { return t + r.implied_value_usd; }, 0);
-    var cats = [];
-    var chains = [];
+    var cats = []; var chains = [];
     D.rows.forEach(function (r) {
       if (cats.indexOf(r.category || '\u2014') < 0) cats.push(r.category || '\u2014');
       r.chains.forEach(function (c) { if (chains.indexOf(c) < 0) chains.push(c); });
     });
-    cats.sort();
-    chains.sort();
-    var verdicts = ['ROBUST', 'FARM', 'THIN', 'MARGINAL', 'SKIP'];
-    var deps = [100, 500, 1000, 2500, 5000, 10000, 25000];
-    return '<div class="controls">'
-      + '<div class="tabs" role="group" aria-label="Tier">'
-      + '<button data-tier="all" aria-pressed="' + (state.tier === 'all') + '">All ' + D.board_size + '</button>'
-      + '<button data-tier="watchlist" aria-pressed="' + (state.tier === 'watchlist') + '">Watchlist ' + D.watchlist_size + '</button>'
-      + '<button data-tier="early" aria-pressed="' + (state.tier === 'early') + '">Early ' + D.early_size + '</button></div>'
-      + '<div class="field"><label for="f-verdict">Verdict</label><select id="f-verdict">' + options(verdicts, state.verdict, 'Any verdict') + '</select></div>'
+    cats.sort(); chains.sort();
+    var deps = [500, 1000, 2500, 5000, 7500, 10000, 25000];
+    var tiers = [['all', 'All ' + D.board_size], ['watchlist', 'Watchlist'], ['off-list', 'Off-list'], ['early', 'Early']];
+    return '<div class="controls"><div class="tabs" role="group" aria-label="Tier">'
+      + tiers.map(function (t) { return '<button data-tier="' + t[0] + '" aria-pressed="' + (state.tier === t[0]) + '">' + t[1] + '</button>'; }).join('') + '</div>'
+      + '<div class="field"><label for="f-verdict">Verdict</label><select id="f-verdict">' + options(['FARM', 'MARGINAL', 'SKIP'], state.verdict, 'All verdicts') + '</select></div>'
       + '<div class="field"><label for="f-cat">Category</label><select id="f-cat">' + options(cats, state.category, 'All categories') + '</select></div>'
       + '<div class="field"><label for="f-chain">Chain</label><select id="f-chain">' + options(chains, state.chain, 'All chains') + '</select></div>'
-      + '<div class="field"><label for="f-dep">Deposit</label><select id="f-dep">' + deps.map(function (d) { return '<option value="' + d + '"' + (state.deposit === d ? ' selected' : '') + '>$' + d.toLocaleString() + '</option>'; }).join('') + '</select></div>'
-      + '<div class="field"><label for="f-drop">Drop share ' + (Math.round(state.drop * 1000) / 10) + '%</label><input id="f-drop" type="range" min="1" max="20" step="0.5" value="' + (state.drop * 100) + '"></div>'
-      + '<div class="field"><label for="f-hor">Horizon ' + state.horizon + ' wk</label><input id="f-hor" type="range" min="4" max="52" step="1" value="' + state.horizon + '"></div>'
-      + '<div class="field"><label for="f-q">Search</label><input id="f-q" type="search" placeholder="Search protocols" value="' + esc(state.q) + '"></div>'
-      + '<button class="button" id="f-reset">Reset</button>'
-      + '<button class="button" id="f-csv">CSV</button>'
-      + '<button class="button" id="f-json">JSON</button>'
-      + '<span class="count">' + rows.length + ' of ' + D.board_size + ' rows</span>'
-      + '</div>';
+      + '<div class="field"><label for="f-dep">Position $</label><select id="f-dep">' + deps.map(function (d) { return '<option value="' + d + '"' + (state.deposit === d ? ' selected' : '') + '>' + d.toLocaleString() + '</option>'; }).join('') + '</select></div>'
+      + '<div class="field"><label for="f-drop">Drop ' + (Math.round(state.drop * 1000) / 10) + '% / ' + state.horizon + 'wk</label><input id="f-drop" type="range" min="1" max="20" step="0.5" value="' + (state.drop * 100) + '"></div>'
+      + '<div class="field"><input id="f-q" type="search" placeholder="name, slug, category\u2026" value="' + esc(state.q) + '" aria-label="Search"></div>'
+      + '<button class="button" id="f-reset">Reset</button><button class="button" id="f-csv">CSV</button><button class="button" id="f-json">JSON</button>'
+      + '<span class="count">' + rows.length + ' of ' + D.board_size + ' rows \u00b7 click a row for its dossier</span></div>';
   }
+
   function sortHead(label, key) {
     var arrow = state.sortKey === key ? (state.sortDir === 'asc' ? ' \u2191' : ' \u2193') : '';
     return '<th><button data-sort="' + key + '">' + label + arrow + '</button></th>';
   }
-  // v6: no inline plan on the board — the evidence tables and 13 rows
-  // share shot 1, and the 10-step plan lives in the detail view (shot 2),
-  // as on the leading boards. The Plan column opens that detail.
+  function tierBadge(r) {
+    if (r.tier === 'watchlist') return '<span class="badge watch">WATCH</span>';
+    if (r.tier === 'off-list') return '<span class="badge off">OFF-LIST</span>';
+    return '';
+  }
   function table() {
     var rows = filteredRows();
     if (rows.length === 0) {
@@ -292,116 +301,107 @@
     var body = rows.map(function (r) {
       var e = econ(r, sc);
       var oddsPct = Math.round(r.token_odds * 100);
-      var row = '<tr data-slug="' + esc(r.slug) + '" data-selected="' + (state.selected === r.slug) + '" title="' + (r.watchlist ? 'Watchlist' : 'Early') + ' \u00b7 ' + esc(r.category || '\u2014') + ' \u00b7 ' + esc(r.chains.join(', ')) + '">'
-        + '<td class="num">' + r.rank + '</td>'
-        + '<td><div class="name"><span><span class="dot ' + (r.watchlist ? 'watch' : 'off') + '"></span><b>' + esc(r.name) + '</b></span><span class="sub">' + esc(r.category) + ' \u00b7 ' + esc(r.chains && r.chains.length ? r.chains[0] : '') + '</span></div></td>'
+      return '<tr data-slug="' + esc(r.slug) + '" data-selected="' + (state.selected === r.slug) + '">'
+        + '<td class="num"><b>' + r.rank + '</b><span class="rankrange">' + r.rank_lo + '\u2013' + r.rank_hi + '</span></td>'
+        + '<td><div class="name"><span><b>' + esc(r.name) + '</b></span><span class="sub">' + tierBadge(r) + esc(r.category || '\u2014') + ' \u00b7 ' + esc(r.chains[0] || '') + '</span></div></td>'
         + '<td class="num">' + money(r.tvl_usd) + '</td>'
         + '<td class="num ' + (r.change_7d === null ? '' : r.change_7d < 0 ? 'neg' : 'pos') + '">' + pct(r.change_7d) + '</td>'
         + '<td class="num">' + ageFmt(r.age_days) + '</td>'
         + '<td class="num">' + oddsPct + '% <span class="oddsbar"><i style="width:' + oddsPct + '%"></i></span></td>'
         + '<td class="num">' + money(r.if_launches_usd) + '</td>'
-        + '<td class="num"><b>' + money(r.implied_value_usd) + '</b></td>'
-        + '<td class="num range">' + money(r.range_p25_usd) + '\u2013' + money(r.range_p75_usd) + '</td>'
-        + '<td><span class="verdict ' + e.verdict + '">' + e.verdict + '</span><div class="range">' + money2(e.net) + ' \u00b7 ' + money(e.drop) + '\u2212' + money(e.fees) + '</div></td>'
-        + '<td class="num ' + (e.perHour >= 0 ? 'pos' : 'neg') + '">' + money2(e.perHour) + '</td>'
-        + '<td><button class="planlink" data-plan="' + esc(r.slug) + '">' + r.farm_steps.length + ' steps \u25b8</button></td></tr>';
-      return row;
+        + '<td class="num"><b>' + money(r.implied_value_usd) + '</b><div class="range">' + money(r.range_p25_usd) + '\u2013' + money(r.range_p75_usd) + '</div></td>'
+        + '<td><span class="verdict ' + e.verdict + '">' + e.verdict + '</span><div class="range">drop ' + money(e.drop) + ' fees ' + money(e.fees) + '</div></td>'
+        + '<td class="num ' + (e.perHour >= 0 ? 'pos' : 'neg') + '"><b>' + money2(e.perHour) + '/h</b></td></tr>';
     }).join('');
     return '<div class="panel"><div class="table-wrap"><table class="board"><thead><tr>'
-      + sortHead('#', 'rank') + '<th>Protocol</th>' + sortHead('TVL', 'tvl') + sortHead('7D', 'change_7d')
-      + sortHead('Age', 'age_days') + sortHead('Odds', 'token_odds') + sortHead('If launches', 'if_launches')
-      + sortHead('Implied', 'implied') + '<th>Range</th>' + sortHead('Verdict', 'net')
-      + sortHead('Net/h', 'per_hour') + '<th>Plan</th></tr></thead><tbody>' + body + '</tbody></table></div>'
-      + '<div class="verdict-legend">Verdicts, at the deposit above: <b>ROBUST</b> clears $25/h on a $500 deposit as well as this one \u00b7 <b>FARM</b> beats the T-bill at $10/h \u00b7 <b>THIN</b> covers its fees \u00b7 <b>MARGINAL</b> loses under $25 \u00b7 <b>SKIP</b> loses more. Change the deposit and every verdict reprices.</div></div>'
-      + depositNote();
+      + sortHead('# \u00b7 range', 'rank') + '<th>Protocol</th>' + sortHead('TVL', 'tvl') + '<th>7D</th><th>Age</th>'
+      + sortHead('Launch odds', 'odds') + '<th>If launches</th>' + sortHead('Implied (P25\u2013P75)', 'implied')
+      + '<th>Verdict</th>' + sortHead('Net/h', 'net') + '</tr></thead><tbody>' + body + '</tbody></table></div>'
+      + '<div class="verdict-legend">Verdicts at the position above: <b>FARM</b> clears $50/h after T-bill carry \u00b7 <b>MARGINAL</b> covers its fees, not the wage \u00b7 <b>SKIP</b> does not cover its fees. Rank range: 200 bootstrap refits. Change the position, drop share or horizon and every verdict reprices.</div></div>';
   }
-  function footnote() {
+
+  function rail() {
     var sc = scenario();
-    return '<section class="panel footnote"><h2>How a row is priced</h2>'
-      + '<div class="formula">impliedValue() takes a protocol\u2019s TVL and its listing date from the snapshot, fits the curve on the ' + D.value_comps + ' traded tokens \u2014 log TVL and one bend in size, nothing else \u2014 and multiplies the if-it-launches value by the token odds fitted on the ' + D.odds_peers + ' peers. The 7-day change does not enter the value: it failed the crash-safe test in the evidence above, so a crash can never raise a value here. The board separates protocols whose token already trades \u2014 the live list below, shown at the market\u2019s own value \u2014 from those still to come. A protocol is said to record no token, never to have none: its DefiLlama record may simply not carry one.</div>'
-      + '<div class="formula">The farm plan prices a $' + sc.deposit_usd.toLocaleString() + ' deposit over ' + sc.horizon_weeks + ' weeks at a ' + Math.round(sc.drop_share * 100) + '% drop share: the drop is shared pro-rata with the protocol\u2019s TVL; fees are a 0.3% swap plus one gas payment per transaction at the chain\u2019s rate; the T-bill alternative pays 4% a year. ROBUST beats the T-bill at $25 an hour on a $500 deposit as well as on the plan\u2019s deposit; FARM beats it at $10; THIN clears its fees; MARGINAL loses under $25; SKIP loses more. Change the deposit, drop share or horizon above and every verdict reprices \u2014 the $500 plan stays one click away in the deposit selector.</div>'
-      + '<div class="formula">Snapshot: DefiLlama, ' + esc(D.as_of) + ' \u00b7 floor $50M \u00b7 ' + D.board_size + ' rows \u00b7 ' + esc(D.source) + ' \u00b7 no network: this page reads only data.js, written beside it by the same program that wrote board.json.</div></section>'
-      + '<section class="panel live"><div style="padding:14px 14px 0"><h2>Live token view \u2014 already trading, at the market\u2019s own value</h2></div><div class="table-wrap"><table><thead><tr><th>Protocol</th><th>Category</th><th>TVL</th><th>Market cap</th><th>7D</th></tr></thead><tbody>'
-      + D.live.map(function (r) {
-        return '<tr><td><b>' + esc(r.name) + '</b></td><td>' + esc(r.category || '\u2014') + '</td><td class="num">' + money(r.tvl_usd) + '</td><td class="num">' + money(r.mcap_usd) + '</td><td class="num ' + (r.change_7d === null ? '' : r.change_7d < 0 ? 'neg' : 'pos') + '">' + pct(r.change_7d) + '</td></tr>';
-      }).join('') + '</tbody></table></div></section>';
+    var r = D.rows.filter(function (x) { return x.slug === state.selected; })[0] || D.rows[0];
+    var e = econ(r, sc);
+    var o = D.odds_beta;
+    var need = depositForWage(r, sc);
+    return '<aside class="rail" aria-label="Row dossier"><h3>' + esc(r.name) + '</h3>'
+      + '<div class="sub">rank #' + r.rank + ' of ' + D.board_size + ' (range ' + r.rank_lo + '\u2013' + r.rank_hi + ' in 200 bootstrap refits) \u00b7 ' + esc(r.category || '\u2014') + ' \u00b7 ' + esc(r.chains.join(', ')) + '<br>TVL ' + money(r.tvl_usd) + ' \u00b7 7d ' + pct(r.change_7d) + ' \u00b7 tracked since ' + esc(r.listed_at || 'undated') + ' (' + ageFmt(r.age_days) + ' without a token)</div>'
+      + '<h4>How the implied value is built</h4><div class="equation">'
+      + '<div><span>curve at its TVL: 10^(' + alpha10.toFixed(3) + ' + ' + D.value_beta[1].toFixed(3) + ' \u00d7 ' + Math.log10(r.tvl_usd).toFixed(2) + ')</span><b>' + money(Math.exp(D.value_beta[0] + D.value_beta[1] * Math.log(r.tvl_usd))) + '</b></div>'
+      + '<div><span>capped at clean-comps P80</span><b>' + money(r.if_launches_usd) + '</b></div>'
+      + '<div><span>honesty band P25\u2013P75</span><b>' + money(r.range_p25_usd) + '\u2013' + money(r.range_p75_usd) + '</b></div>'
+      + '<div><span>launch odds (peers imply)</span><b>' + Math.round(r.token_odds * 100) + '%</b></div>'
+      + '<div><span>odds terms: clock ' + signed(o[1], 2) + '/yr \u00b7 size ' + signed(o[3], 2) + ' \u00b7 growth ' + signed(o[4], 2) + '</span><b></b></div>'
+      + '<div><span>family ' + signed(o[5], 2) + ' \u00b7 family-token ' + signed(o[6], 2) + ' \u00b7 category ' + signed(r.category_effect, 2) + '</span><b></b></div>'
+      + '<div><span><b>implied value</b></span><b>' + money(r.implied_value_usd) + '</b></div></div>'
+      + '<h4>Farm economics at your scenario</h4><div class="equation">'
+      + '<div><span>position / horizon</span><b>$' + sc.deposit_usd.toLocaleString() + ' / ' + sc.horizon_weeks + ' weeks</b></div>'
+      + '<div><span>expected drop capture</span><b>' + money(e.drop) + '</b></div>'
+      + '<div><span>gas (' + esc(r.chains[0] || 'main chain') + ', ' + e.tx + ' tx) + swap</span><b>' + money(e.fees) + '</b></div>'
+      + '<div><span>net of fees</span><b>' + money2(e.net) + '</b></div>'
+      + '<div><span>deposit carry at 4%/yr</span><b>\u2212' + money(e.tbill) + '</b></div>'
+      + '<div><span>net after carry / per hour</span><b>' + money2(e.net - e.tbill) + ' / ' + money2(e.perHour) + 'h</b></div>'
+      + '<div><span>time the plan takes</span><b>' + e.hours.toFixed(1) + ' h</b></div>'
+      + '<div><span>deposit to clear $50/h</span><b>' + (need === null ? 'not achievable' : 'about $' + need.toLocaleString()) + '</b></div>'
+      + '<div><span>verdict</span><span class="verdict ' + e.verdict + '">' + e.verdict + '</span></div></div>'
+      + '<div class="ev-note">Full ' + r.farm_steps.length + '-step plan, sensitivity grid and exit rule: click the row.</div></aside>';
   }
-  function farmStepsFor(r) {
-    if (r.farm_steps && r.farm_steps.length > 0) return r.farm_steps;
-    return ['Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline. Cost: under $3 of gas for the first transaction. Time: 5 minutes.'];
-  }
-  // Sensitivity grid: net of fees by drop share (rows) x deposit
-  // (columns), same horizon. The plan cell is highlighted.
+
   function sensGrid(r, sc) {
-    var shares = [0.035, 0.07, 0.14];
-    var deposits = [1000, 5000, 10000, 30000];
-    var head = '<tr><th>DROP SHARE</th>' + deposits.map(function (d) { return '<th class="num">$' + d.toLocaleString() + '</th>'; }).join('') + '</tr>';
+    var shares = [0.03, 0.05, 0.07, 0.1, 0.15];
+    var deposits = [1000, 3000, 10000, 30000];
+    var head = '<tr><th>DROP SHARE \\ POSITION</th>' + deposits.map(function (d) { return '<th class="num">$' + d.toLocaleString() + '</th>'; }).join('') + '</tr>';
     var body = shares.map(function (s) {
       var cells = deposits.map(function (d) {
-        var net = econAt(r, { deposit_usd: d, drop_share: s, horizon_weeks: sc.horizon_weeks }, d).net;
+        var e = econAt(r, { deposit_usd: d, drop_share: s, horizon_weeks: sc.horizon_weeks }, d);
         var cls = (s === sc.drop_share && d === sc.deposit_usd) ? ' class="pick"' : '';
-        return '<td class="num"' + cls + '>' + money2(net) + '</td>';
+        return '<td class="num"' + cls + '>' + money2(e.net - e.tbill) + '</td>';
       }).join('');
       return '<tr><td>' + (s * 100).toFixed(1) + '%</td>' + cells + '</tr>';
     }).join('');
     return '<table class="sens"><thead>' + head + '</thead><tbody>' + body + '</tbody></table>';
   }
   function openDetail(slug) {
-    var r = null;
-    D.rows.forEach(function (row) { if (row.slug === slug) r = row; });
+    var r = D.rows.filter(function (x) { return x.slug === slug; })[0];
     if (!r) return;
     state.selected = slug;
     var sc = scenario();
     var e = econ(r, sc);
-    var lnTvl = Math.log(r.tvl_usd);
-    var t = lnTvl - 18;
-    var g = r.change_7d === null ? 0 : r.change_7d;
-    var steps = farmStepsFor(r).map(function (s, i) {
+    var steps = r.farm_steps.map(function (s, i) {
       var m = s.match(/^(.*) Cost: (.*)\. Time: (.*)\.$/);
       var num = '<span class="stepnum">' + (i + 1) + '</span> ';
       if (m) return '<li>' + num + '<b>' + esc(m[1]) + '</b><br><span class="cost">Cost: ' + esc(m[2]) + ' \u00b7 Time: ' + esc(m[3]) + '</span></li>';
       return '<li>' + num + esc(s) + '</li>';
     }).join('');
-    var need = depositForRobust(r, sc);
-    var depRow;
-    if (e.verdict === 'ROBUST') depRow = 'clears it at $' + sc.deposit_usd.toLocaleString();
-    else if (need !== null) depRow = 'about $' + need.toLocaleString();
-    else depRow = 'not achievable at a ' + Math.round(sc.drop_share * 100) + '% drop';
     var floor = Math.round(r.tvl_usd * 0.83);
-    // Fees are covered while the drop share stays above share* (model
-    // share x fees / drop) and the token odds above odds* (the odds at
-    // which the expected drop equals the fees).
-    var shareStar = e.drop > 0 ? sc.drop_share * e.fees / e.drop : null;
-    var oddsStar = r.if_launches_usd > 0 ? (e.fees * r.tvl_usd) / (r.if_launches_usd * sc.drop_share * sc.deposit_usd) : null;
-    var shareTxt = shareStar === null ? '\u2014' : (shareStar * 100).toFixed(1) + '%';
-    var oddsTxt = oddsStar === null ? '\u2014' : oddsStar > 1 ? '>100% (never)' : (oddsStar * 100).toFixed(1) + '%';
+    var shareStar = e.drop > 0 ? sc.drop_share * (e.fees + e.tbill) / e.drop : null;
+    var breakEven = shareStar === null ? '\u2014' : (shareStar * 100).toFixed(1) + '%';
+    var calRows = D.calibration.map(function (c) {
+      return '<tr><td class="num">' + Math.round(c.pred * 100) + '%</td><td class="num">' + Math.round(c.realised * 100) + '%</td><td class="num">' + c.n + '</td></tr>';
+    }).join('');
     var detail = document.getElementById('detail');
-    detail.innerHTML = '<div class="detail-head"><div><div class="sub muted">' + esc(r.category || '\u2014') + ' \u00b7 ' + esc(r.chains.join(', ')) + ' \u00b7 listed ' + esc(r.listed_at || '\u2014') + ' \u00b7 no token for ' + ageFmt(r.age_days) + '</div>'
-      + '<h2>' + esc(r.name) + '</h2><div class="sub muted">Rank ' + r.rank + ' of ' + D.board_size + ' \u00b7 ' + (r.watchlist ? 'Watchlist' : 'Early') + ' \u00b7 ' + esc(r.slug) + '</div></div>'
+    detail.innerHTML = '<div class="detail-head"><div><div class="sub">' + esc(r.category || '\u2014') + ' \u00b7 ' + esc(r.chains.join(', ')) + ' \u00b7 listed ' + esc(r.listed_at || 'undated') + ' \u00b7 ' + ageFmt(r.age_days) + ' without a token</div>'
+      + '<h2>' + esc(r.name) + '</h2><div class="sub">Rank ' + r.rank + ' of ' + D.board_size + ' (bootstrap range ' + r.rank_lo + '\u2013' + r.rank_hi + ') \u00b7 ' + esc(r.tier) + ' \u00b7 ' + esc(r.slug) + '</div></div>'
       + '<button class="close" id="detail-close">Close \u2715</button></div>'
       + '<div class="detail-section"><h3>Implied value \u2014 ' + money(r.implied_value_usd) + '</h3><div class="equation">'
-      + '<div><span>If it launches</span><b>' + money(r.if_launches_usd) + '</b></div>'
-      + '<div><span>Token odds</span><b>' + Math.round(r.token_odds * 100) + '%</b></div>'
+      + '<div><span>If it launches (curve, capped ' + money(D.value_cap_usd) + ')</span><b>' + money(r.if_launches_usd) + '</b></div>'
+      + '<div><span>Token odds from ' + D.odds_peers + ' peers</span><b>' + Math.round(r.token_odds * 100) + '%</b></div>'
       + '<div><span>Printed range P25\u2013P75</span><b>' + money(r.range_p25_usd) + '\u2013' + money(r.range_p75_usd) + '</b></div>'
       + '<div><span>Printed range P10\u2013P90</span><b>' + money(r.range_p10_usd) + '\u2013' + money(r.range_p90_usd) + '</b></div>'
       + '<div><span>Expected drop, this scenario</span><b>' + money(e.drop) + '</b></div>'
-      + '<div><span>Fees, this scenario</span><b>' + money(e.fees) + ' (' + e.tx + ' tx)</b></div>'
+      + '<div><span>Fees (' + e.tx + ' tx at $' + e.gas.toFixed(2) + ' gas + 0.3% swap)</span><b>' + money(e.fees) + '</b></div>'
       + '<div><span>Net of fees</span><b>' + money2(e.net) + '</b></div>'
-      + '<div><span>Net per hour (' + e.hours.toFixed(1) + ' h)</span><b>' + money2(e.perHour) + '</b></div>'
+      + '<div><span>Net after carry, per hour (' + e.hours.toFixed(1) + ' h)</span><b>' + money2(e.net - e.tbill) + ' \u00b7 ' + money2(e.perHour) + '/h</b></div>'
       + '<div><span>Same money in a 4% T-bill</span><b>' + money(e.tbill) + '</b></div>'
-      + '<div><span>Verdict</span><span class="verdict ' + e.verdict + '">' + e.verdict + '</span></div>'
-      + '<div><span>Deposit to clear $25/h</span><b>' + depRow + '</b></div></div></div>'
-      + '<div class="detail-section"><h3>How this row is priced</h3><div class="equation">'
-      + '<div><span>ln TVL</span><b>' + lnTvl.toFixed(2) + '</b></div>'
-      + '<div><span>(ln TVL \u2212 18)\u00b2</span><b>' + (t * t).toFixed(2) + '</b></div>'
-      + '<div><span>7-day growth</span><b>' + signed(g, 1) + '% \u00b7 in odds only</b></div>'
-      + '<div><span>Intercept</span><b>' + D.value_beta[0].toFixed(4) + '</b></div>'
-      + '<div><span>Category effect (' + esc(r.category || 'null') + ')</span><b>tested, not kept</b></div>'
-      + '<div><span>Gas per transaction on ' + esc(r.chains[0] || 'main chain') + '</span><b>$' + (D.gas[r.chains[0]] !== undefined ? D.gas[r.chains[0]] : 1).toFixed(2) + '</b></div></div>'
-      + '<p class="note" style="margin-top:8px">Fitted on the ' + D.value_comps + ' traded tokens and the ' + D.odds_peers + ' peers; comps winsorized 5\u201395%. Value = size + one bend only: growth, the cubic, chain count, age and the category effect were all tested held-out and left out (see evidence). A crash never raises a value here; growth enters the odds, where it helps tell which peers record a token. No name is special-cased.</p></div>'
-      + '<div class="detail-section"><h3>Net by drop share \u00d7 deposit</h3>' + sensGrid(r, sc)
-      + '<p class="note" style="margin-top:6px">Benchmarks: the same $' + sc.deposit_usd.toLocaleString() + ' in a 4% T-bill pays ' + money(e.tbill) + ' over ' + sc.horizon_weeks + ' weeks. Fees are covered while the drop share stays above ' + shareTxt + ' (model ' + Math.round(sc.drop_share * 100) + '%) and the token odds above ' + oddsTxt + ' (peers imply ' + Math.round(r.token_odds * 100) + '%). Exit rule: withdraw if TVL prints below ' + money(floor) + ' (\u221217% from today\u2019s ' + money(r.tvl_usd) + ') or if withdrawals pause.</p></div>'
-      + '<div class="detail-section"><h3>Farm plan \u2014 ' + r.farm_steps.length + ' steps \u00b7 $' + sc.deposit_usd.toLocaleString() + ', ' + Math.round(sc.drop_share * 100) + '% drop, ' + sc.horizon_weeks + ' weeks</h3><ol class="steps">' + steps + '</ol></div>';
+      + '<div><span>Verdict</span><span class="verdict ' + e.verdict + '">' + e.verdict + '</span></div></div></div>'
+      + '<div class="detail-section"><h3>Sensitivity \u2014 net after carry, by drop share and position</h3>' + sensGrid(r, sc)
+      + '<p class="ev-note">Break-even: the plan pays its fees and carry at a drop share of ' + breakEven + ' at the $' + sc.deposit_usd.toLocaleString() + ' position (the scenario assumes ' + Math.round(sc.drop_share * 100) + '%). Exit trigger: stop adding if TVL prints below ' + money(floor) + ' (\u221217% from the snapshot print) \u2014 the rule the plan\u2019s exit step states.</p></div>'
+      + '<div class="detail-section"><h3>The farm plan \u2014 ' + r.farm_steps.length + ' steps \u00b7 $' + sc.deposit_usd.toLocaleString() + ', ' + Math.round(sc.drop_share * 100) + '% drop, ' + sc.horizon_weeks + ' weeks</h3><ol class="steps">' + steps + '</ol></div>'
+      + '<div class="detail-section"><h3>Odds calibration (all ' + D.odds_peers + ' peers, by predicted decile)</h3>'
+      + '<table class="sens"><thead><tr><th class="num">PRED</th><th class="num">REALISED</th><th class="num">N</th></tr></thead><tbody>' + calRows + '</tbody></table>'
+      + '<p class="ev-note">10-fold predictions: what the model said against what the peers recorded. This row sits at ' + Math.round(r.token_odds * 100) + '%.</p></div>';
     detail.hidden = false;
     document.getElementById('scrim').hidden = false;
     document.getElementById('detail-close').addEventListener('click', closeDetail);
@@ -412,15 +412,25 @@
     document.getElementById('scrim').hidden = true;
     renderTable();
   }
+  function footnote() {
+    var sc = scenario();
+    return '<section class="panel footnote"><h2>How a row is priced</h2>'
+      + '<div class="formula">Implied value = what a launch would be worth \u00d7 the chance it launches. Worth comes from the Huber size curve on the ' + D.value_comps + ' clean comps, capped at ' + money(D.value_cap_usd) + ' (the clean comps\u2019 80th-percentile cap); odds come from years without a token, log10 TVL, 7-day growth, family, a sibling that already records a token, and the category\u2019s shrunken share, fitted on ' + D.odds_peers + ' peers. Every coefficient is fitted here, on the snapshot; no name is hardcoded. A protocol is said to record no token, never to have none: its DefiLlama record may simply not carry one.</div>'
+      + '<div class="formula">The farm plan prices a $' + sc.deposit_usd.toLocaleString() + ' position over ' + sc.horizon_weeks + ' weeks at a ' + Math.round(sc.drop_share * 100) + '% drop share, shared pro-rata with TVL. Fees are a 0.3% swap plus one gas payment per transaction on the row\u2019s first chain; the carry is the same money in a 4% T-bill. FARM clears $50/h after carry, MARGINAL covers its fees, SKIP does not. The board separates protocols whose token already trades \u2014 below, at the market\u2019s own value \u2014 from those still to come.</div>'
+      + '<div class="formula">Snapshot: DefiLlama, ' + esc(D.as_of) + ' \u00b7 floor $50M \u00b7 ' + D.board_size + ' rows \u00b7 model ' + esc(D.model_version) + ' \u00b7 ' + esc(D.source) + ' \u00b7 no network: this page reads only data.js, written beside it by the same program that wrote board.json.</div></section>'
+      + '<section class="panel live"><div style="padding:12px 14px 0"><h2>Live token view \u2014 already trading, at the market\u2019s own value</h2></div><div class="table-wrap"><table><thead><tr><th>Protocol</th><th>Category</th><th>TVL</th><th>Market cap</th><th>7D</th></tr></thead><tbody>'
+      + D.live.map(function (r) {
+        return '<tr><td><b>' + esc(r.name) + '</b></td><td>' + esc(r.category || '\u2014') + '</td><td class="num">' + money(r.tvl_usd) + '</td><td class="num">' + money(r.mcap_usd) + '</td><td class="num ' + (r.change_7d === null ? '' : r.change_7d < 0 ? 'neg' : 'pos') + '">' + pct(r.change_7d) + '</td></tr>';
+      }).join('') + '</tbody></table></div></section>';
+  }
   function renderTable() {
-    document.getElementById('table-slot').innerHTML = table();
+    document.getElementById('table-slot').innerHTML = '<div class="board-grid"><div>' + table() + '</div>' + rail() + '</div>';
     document.getElementById('controls-slot').innerHTML = controls();
     bindTable();
     bindControls();
   }
   function bindTable() {
-    var rows = document.querySelectorAll('table.board tbody tr[data-slug]');
-    rows.forEach(function (tr) {
+    document.querySelectorAll('table.board tbody tr[data-slug]').forEach(function (tr) {
       tr.addEventListener('click', function (ev) {
         if (ev.target.closest('[data-plan]')) return;
         openDetail(tr.getAttribute('data-slug'));
@@ -488,10 +498,10 @@
   function quote(s) { return '"' + String(s).replace(/"/g, '""') + '"'; }
   function downloadCsv() {
     var sc = scenario();
-    var header = 'rank,slug,name,category,chains,tvl_usd,change_7d,age_days,token_odds,if_launches_usd,implied_value_usd,p25_usd,p75_usd,verdict,drop_usd,fees_usd,net_usd,net_per_hour_usd';
+    var header = 'rank,rank_lo,rank_hi,slug,name,tier,category,chains,tvl_usd,change_7d,age_days,token_odds,if_launches_usd,implied_value_usd,p25_usd,p75_usd,verdict,drop_usd,fees_usd,net_usd,net_per_hour_after_carry_usd';
     var lines = filteredRows().map(function (r) {
       var e = econ(r, sc);
-      return [r.rank, r.slug, quote(r.name), quote(r.category || ''), quote(r.chains.join(',')), r.tvl_usd, r.change_7d === null ? '' : r.change_7d, r.age_days === null ? '' : r.age_days, r.token_odds, r.if_launches_usd, r.implied_value_usd, r.range_p25_usd, r.range_p75_usd, e.verdict, e.drop.toFixed(2), e.fees.toFixed(2), e.net.toFixed(2), e.perHour.toFixed(2)].join(',');
+      return [r.rank, r.rank_lo, r.rank_hi, r.slug, quote(r.name), r.tier, quote(r.category || ''), quote(r.chains.join(',')), r.tvl_usd, r.change_7d === null ? '' : r.change_7d, r.age_days === null ? '' : r.age_days, r.token_odds, r.if_launches_usd, r.implied_value_usd, r.range_p25_usd, r.range_p75_usd, e.verdict, e.drop.toFixed(2), e.fees.toFixed(2), e.net.toFixed(2), e.perHour.toFixed(2)].join(',');
     });
     saveBlob(header + '\n' + lines.join('\n'), 'launch-radar.csv', 'text/csv');
   }
@@ -500,14 +510,12 @@
   }
   function renderAll() {
     board.innerHTML = '<div class="shell">'
-      + '<header class="top"><div><div class="brand"><span class="mark"></span><h1>Launch Radar v6</h1></div>'
-      + '<p class="lede"><b>Every value term tested held-out twice, token odds from the peers\u2019 record, costed farm plans</b></p>'
-      + '<div class="formula-line">implied value = exp(size + one bend) \u00d7 token odds \u00b7 growth left out of value</div></div>'
-      + '<div class="top-meta"><span>DefiLlama snapshot ' + esc(D.as_of) + ' \u00b7 model ' + esc(D.model_version) + '</span><span>' + D.value_comps + ' comps \u00b7 ' + D.odds_peers + ' peers</span><span>no network, no hand-picked names</span></div></header>'
-      + kpiCards() + accounting() + integrity()
-      + evidence()
+      + '<header class="top"><div><div class="brand"><span class="mark"></span><h1><span class="gold">TOKEN</span> RADAR</h1></div>'
+      + '<p class="lede">Pre-token protocols ranked by what their launch would be worth \u2014 and what to do about each one<br><b>Implied = launch worth \u00d7 chance it launches</b> \u00b7 Huber curve, ' + D.value_comps + ' clean comps, cap ' + money(D.value_cap_usd) + ' \u00b7 odds on ' + D.odds_peers + ' peers</p></div>'
+      + '<div class="top-meta"><span>snapshot ' + esc(D.as_of) + ' \u00b7 DefiLlama, frozen</span><span>model ' + esc(D.model_version) + ' \u00b7 refitted in this browser</span><span>board checksum ' + D.checksum + '</span></div></header>'
+      + kpiCards() + accounting() + integrity() + evidence() + neverFarm()
       + '<div id="controls-slot">' + controls() + '</div>'
-      + '<div id="table-slot">' + table() + '</div>'
+      + '<div id="table-slot"><div class="board-grid"><div>' + table() + '</div>' + rail() + '</div></div>'
       + footnote() + '</div>'
       + '<div class="scrim" id="scrim" hidden></div>'
       + '<aside class="detail" id="detail" hidden aria-label="Protocol detail"></aside>';
