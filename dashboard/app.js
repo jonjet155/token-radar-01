@@ -314,8 +314,8 @@
         + '<td class="num ' + (e.perHour >= 0 ? 'pos' : 'neg') + '"><b>' + money2(e.perHour) + '/h</b></td></tr>';
     }).join('');
     return '<div class="panel"><div class="table-wrap"><table class="board"><thead><tr>'
-      + sortHead('# \u00b7 range', 'rank') + '<th>Protocol</th>' + sortHead('TVL', 'tvl') + '<th>7D</th><th>Age</th>'
-      + sortHead('Launch odds', 'odds') + '<th>If launches</th>' + sortHead('Implied (P25\u2013P75)', 'implied')
+      + sortHead('Rank', 'rank') + '<th>Protocol</th>' + sortHead('TVL', 'tvl') + '<th>7D</th><th>Age</th>'
+      + sortHead('Odds', 'odds') + '<th>If launches</th>' + sortHead('Implied<br>(P25\u2013P75)', 'implied')
       + '<th>Verdict</th>' + sortHead('Net/h', 'net') + '</tr></thead><tbody>' + body + '</tbody></table></div>'
       + '<div class="verdict-legend">Verdicts at the position above: <b>FARM</b> clears $50/h after T-bill carry \u00b7 <b>MARGINAL</b> covers its fees, not the wage \u00b7 <b>SKIP</b> does not cover its fees. Rank range: 200 bootstrap refits. Change the position, drop share or horizon and every verdict reprices.</div></div>';
   }

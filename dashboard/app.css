@@ -84,27 +84,28 @@ input[type=range]{min-width:62px;width:62px;padding:0;accent-color:var(--accent)
 .panel{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);overflow:hidden}
 .table-wrap{overflow-x:auto}
 table.board{width:100%;border-collapse:collapse;font-size:10.5px;table-layout:fixed}
-table.board th:nth-child(1){width:34px}table.board th:nth-child(3){width:56px}table.board th:nth-child(4){width:42px}table.board th:nth-child(5){width:44px}table.board th:nth-child(6){width:64px}table.board th:nth-child(7){width:56px}table.board th:nth-child(8){width:86px}table.board th:nth-child(9){width:82px}table.board th:nth-child(10){width:52px}
-table.board th,table.board td{padding:1px 3px;border-bottom:1px solid #eee3cb;text-align:left;vertical-align:middle;line-height:1.15}
-table.board th{color:var(--muted);font-size:10px;font-weight:600;text-transform:uppercase;white-space:nowrap;background:var(--card2)}
-table.board th button{display:inline-flex;align-items:center;gap:3px;border:0;background:none;padding:0;color:inherit;font:inherit;text-transform:uppercase}
+table.board th:nth-child(1){width:36px}table.board th:nth-child(3){width:54px}table.board th:nth-child(4){width:46px}table.board th:nth-child(5){width:52px}table.board th:nth-child(6){width:58px}table.board th:nth-child(7){width:60px}table.board th:nth-child(8){width:92px}table.board th:nth-child(9){width:92px}table.board th:nth-child(10){width:48px}
+table.board th,table.board td{padding:0 3px;border-bottom:1px solid #eee3cb;text-align:left;vertical-align:middle;line-height:1.15}
+table.board th{color:var(--muted);font-size:9.5px;font-weight:600;text-transform:uppercase;white-space:normal;line-height:1.15;vertical-align:bottom;overflow:hidden;padding-top:2px;padding-bottom:2px;background:var(--card2)}
+table.board th button{display:inline-block;border:0;background:none;padding:0;color:inherit;font:inherit;text-transform:uppercase;text-align:left;white-space:normal;line-height:1.15}
 table.board tbody tr{cursor:pointer}
 table.board tbody tr:hover{background:#faf3e0}
 table.board tr[data-selected=true]{background:#f3e5c3}
-.name{display:grid;gap:0}
-.name b{font-weight:650;font-size:11.5px;line-height:1.2;white-space:nowrap}
-.name .sub{color:var(--muted);font-size:9.5px;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:168px}
-.badge{display:inline-block;padding:0 5px;border-radius:3px;font-size:9px;font-weight:800;letter-spacing:.04em;vertical-align:1px;margin-left:5px}
+.name{display:grid;gap:0;min-width:0}
+.name span{min-width:0}
+.name b{display:block;font-weight:650;font-size:11.5px;line-height:1.15;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.name .sub{color:var(--muted);font-size:9.5px;line-height:1.15;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.badge{display:inline-block;padding:0 5px;border-radius:3px;font-size:9px;font-weight:800;letter-spacing:.04em;vertical-align:1px;margin-right:4px}
 .badge.watch{background:#f3e5c3;color:var(--accent);border:1px solid var(--accent2)}
 .badge.off{background:#e8eef4;color:var(--blue);border:1px solid #b9cbdd}
-.verdict{display:inline-block;padding:1px 6px;border-radius:4px;font-size:10.5px;font-weight:800;line-height:1.3;white-space:nowrap}
+.verdict{display:inline-block;padding:0 6px;border-radius:4px;font-size:10.5px;font-weight:800;line-height:1.25;white-space:nowrap}
 .verdict.FARM{background:#dcefe2;color:var(--green)}
 .verdict.MARGINAL{background:#f3e5c3;color:var(--accent)}
 .verdict.SKIP{background:#f6dcd6;color:var(--red)}
 .oddsbar{display:inline-block;width:20px;height:6px;border-radius:3px;background:#e7dcc4;overflow:hidden;vertical-align:middle}
 .oddsbar i{display:block;height:100%;background:var(--accent)}
-.range{color:var(--muted);font-size:10px;line-height:1.2;white-space:nowrap}
-.rankrange{color:var(--faint);font-size:10px;display:block}
+.range{color:var(--muted);font-size:9.5px;line-height:1.15;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rankrange{color:var(--faint);font-size:8.5px;letter-spacing:-.03em;display:block;white-space:nowrap}
 .rail{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:7px 11px;font-size:11px;line-height:1.5}
 .rail h3{font-size:15px}
 .rail .sub{color:var(--muted);font-size:11px}
