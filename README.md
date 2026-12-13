@@ -1,6 +1,6 @@
 [![token-radar-01](https://make.fun/badge/token-radar-01.svg)](https://make.fun/bounty/token-radar-01)
-[![token-radar-01 rank](https://make.fun/badge/token-radar-01-rank.svg)](https://make.fun/bounty/token-radar-01)
-[![token-radar-01 reward](https://make.fun/badge/token-radar-01-reward.svg)](https://make.fun/bounty/token-radar-01)
+[![token-radar-01 rank](https://make.fun/badge/token-radar-01/jonjet155/token-radar-01/rank.svg)](https://make.fun/bounty/token-radar-01)
+[![token-radar-01 reward](https://make.fun/badge/token-radar-01/jonjet155/token-radar-01/reward.svg)](https://make.fun/bounty/token-radar-01)
 
 # Token Radar — Huber size curve on 75 clean comps, token odds from 518 peers, every protocol accounted for, carry-hurdled farm plans
 
